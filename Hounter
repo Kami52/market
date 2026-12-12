@@ -1,0 +1,253 @@
+// Crypto Hunter bot - Cloudflare Worker
+// Set these in Cloudflare (Settings > Variables and Secrets), NOT in this file:
+//   BOT_TOKEN (Secret) - bot token from BotFather
+//   CHANNEL   (Text)   - e.g. @cryptohunter1_ai
+//   TEST_KEY  (Secret) - any password, letters and numbers only
+
+const CHANNEL_COINS = ["bitcoin", "ethereum", "binancecoin", "solana", "ripple", "the-open-network"];
+
+const ALIASES = {
+  "بیت کوین": "bitcoin", "بیتکوین": "bitcoin", "اتریوم": "ethereum",
+  "تتر": "tether", "ریپل": "ripple", "سولانا": "solana", "تون": "toncoin",
+  "دوج": "dogecoin", "دوج کوین": "dogecoin", "بایننس": "bnb", "ترون": "tron",
+  "کاردانو": "cardano", "لایت کوین": "litecoin", "شیبا": "shiba inu",
+};
+
+const HELP =
+  "سلام 👋 به Crypto Hunter خوش اومدی.\n\n" +
+  "اسم یا نماد هر ارزی رو بفرست، مثلاً: btc یا اتریوم\n" +
+  "برای توکن‌های جدید، آدرس کانترکت رو بفرست.\n\n" +
+  "/top ← ۱۰ ارز برتر بازار\n\n" +
+  "برای توکن‌ها نقدینگی و ریسک هم نشون میدم.";
+
+// ---------- formatting ----------
+const NF = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
+
+function usd(n) {
+  n = Number(n);
+  return isFinite(n) ? "$" + NF.format(n) : "نامشخص";
+}
+function price(p) {
+  p = Number(p);
+  if (!isFinite(p)) return "نامشخص";
+  if (p >= 1) return "$" + p.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return "$" + p.toFixed(12).replace(/0+$/, "").replace(/\.$/, "");
+}
+function pct(c) {
+  c = Number(c) || 0;
+  return (c >= 0 ? "+" : "") + c.toFixed(2) + "%";
+}
+
+// ---------- data ----------
+async function getJSON(url) {
+  const r = await fetch(url, { headers: { "User-Agent": "cryptohunter-bot", Accept: "application/json" } });
+  if (!r.ok) throw new Error("HTTP " + r.status + " " + url.split("?")[0]);
+  return r.json();
+}
+
+function markets(ids) {
+  return getJSON(
+    "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=" +
+      encodeURIComponent(ids.join(",")) +
+      "&order=market_cap_desc&per_page=50&page=1"
+  );
+}
+function topMarkets(n) {
+  return getJSON(
+    "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=" + n + "&page=1"
+  );
+}
+
+async function findCoin(q) {
+  const s = await getJSON("https://api.coingecko.com/api/v3/search?query=" + encodeURIComponent(q));
+  const coins = s.coins || [];
+  if (!coins.length) return null;
+  const ql = q.toLowerCase();
+  const exact = coins.filter(
+    (c) => c.symbol.toLowerCase() === ql || c.name.toLowerCase() === ql || c.id === ql
+  );
+  const list = (exact.length ? exact : coins).slice();
+  list.sort((a, b) => (a.market_cap_rank || 1e9) - (b.market_cap_rank || 1e9));
+  const m = await markets([list[0].id]);
+  return m[0] || null;
+}
+
+function isAddress(t) {
+  return (
+    /^0x[a-fA-F0-9]{40}$/.test(t) ||
+    /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(t) ||
+    /^(EQ|UQ)[A-Za-z0-9_-]{46}$/.test(t)
+  );
+}
+
+function bestPair(pairs, addr) {
+  let list = pairs || [];
+  if (addr) {
+    const a = addr.toLowerCase();
+    const exact = list.filter((p) => p.baseToken && p.baseToken.address && p.baseToken.address.toLowerCase() === a);
+    if (exact.length) list = exact;
+  }
+  list = list.filter((p) => p.priceUsd);
+  list.sort((a, b) => ((b.liquidity && b.liquidity.usd) || 0) - ((a.liquidity && a.liquidity.usd) || 0));
+  return list[0] || null;
+}
+async function dexByAddress(addr) {
+  const d = await getJSON("https://api.dexscreener.com/latest/dex/tokens/" + encodeURIComponent(addr));
+  return bestPair(d.pairs, addr);
+}
+async function dexSearch(q) {
+  const d = await getJSON("https://api.dexscreener.com/latest/dex/search?q=" + encodeURIComponent(q));
+  return bestPair(d.pairs, null);
+}
+
+// ---------- messages ----------
+function listMessage(coins, title) {
+  const lines = [title, ""];
+  for (const c of coins) {
+    const ch = c.price_change_percentage_24h || 0;
+    lines.push(`${ch >= 0 ? "🟢" : "🔴"} ${c.symbol.toUpperCase()}: ${price(c.current_price)}  (${pct(ch)})`);
+  }
+  lines.push("", "تغییرات ۲۴ ساعت گذشته");
+  return lines.join("\n");
+}
+
+function coinMessage(c) {
+  const ch = c.price_change_percentage_24h || 0;
+  return [
+    `🪙 ${c.name} (${c.symbol.toUpperCase()})`,
+    `💵 قیمت: ${price(c.current_price)}`,
+    `${ch >= 0 ? "📈" : "📉"} تغییر ۲۴ ساعت: ${pct(ch)}`,
+    `🏦 ارزش بازار: ${usd(c.market_cap)}${c.market_cap_rank ? " (رتبه " + c.market_cap_rank + ")" : ""}`,
+    `🔁 حجم ۲۴ ساعت: ${usd(c.total_volume)}`,
+    "",
+    "این اطلاعات توصیه‌ی خرید یا فروش نیست.",
+  ].join("\n");
+}
+
+function dexMessage(p, byName) {
+  const liq = Number(p.liquidity && p.liquidity.usd) || 0;
+  const ageDays = p.pairCreatedAt ? Math.floor((Date.now() - p.pairCreatedAt) / 86400000) : null;
+  const lines = [
+    `🪙 ${p.baseToken.name} (${p.baseToken.symbol})`,
+    `🌐 شبکه: ${p.chainId} | صرافی: ${p.dexId}`,
+    `💵 قیمت: ${price(p.priceUsd)}`,
+    `📈 تغییر ۲۴ ساعت: ${pct(p.priceChange && p.priceChange.h24)}`,
+    `💧 نقدینگی: ${usd(liq)}`,
+    `🔁 حجم ۲۴ ساعت: ${usd(p.volume && p.volume.h24)}`,
+  ];
+  if (p.marketCap) lines.push(`🏦 ارزش بازار: ${usd(p.marketCap)}`);
+  if (ageDays !== null) lines.push(`⏳ سن: ${ageDays} روز`);
+  lines.push("");
+  if (liq < 5000) {
+    lines.push("🚨 نقدینگی خیلی کمه (زیر ۵ هزار دلار). این قیمت واقعی نیست و ممکنه نتونی بفروشی. ریسک بسیار بالا.");
+  } else if (liq < 50000) {
+    lines.push("⚠️ نقدینگی کمه. با یه خرید یا فروش کوچیک، قیمت خیلی تغییر می‌کنه.");
+  }
+  if (ageDays !== null && ageDays < 7) lines.push("⚠️ این توکن خیلی جدیده (کمتر از ۷ روز).");
+  if (byName) lines.push("⚠️ با این اسم چند توکن وجود داره. آدرس کانترکت رو چک کن.");
+  if (p.url) lines.push(`🔗 ${p.url}`);
+  lines.push("", "این اطلاعات توصیه‌ی خرید یا فروش نیست.");
+  return lines.join("\n");
+}
+
+// ---------- Telegram ----------
+async function tg(env, method, body) {
+  const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return r.status + " " + (await r.text()).slice(0, 300);
+}
+const send = (env, chat_id, text) => tg(env, "sendMessage", { chat_id, text, disable_web_page_preview: true });
+
+async function answer(text) {
+  const t = text.trim();
+  if (t === "/start" || t === "/help" || t.startsWith("/start ")) return HELP;
+  if (t === "/top" || t.startsWith("/top@")) return listMessage(await topMarkets(10), "🏆 ۱۰ ارز برتر بازار");
+  let q = t.replace(/^\/(price|p)(@\w+)?\s*/i, "").trim();
+  if (!q || q.startsWith("/")) return HELP;
+  if (q.length > 80) return "ورودی خیلی طولانیه.";
+  if (isAddress(q)) {
+    const p = await dexByAddress(q);
+    return p ? dexMessage(p, false) : "این آدرس رو پیدا نکردم. مطمئن شو آدرس کانترکت درسته.";
+  }
+  q = ALIASES[q] || q;
+  const c = await findCoin(q);
+  if (c) return coinMessage(c);
+  const p = await dexSearch(q);
+  return p
+    ? dexMessage(p, true)
+    : `چیزی با «${q}» پیدا نکردم. اسم یا نماد دیگه‌ای امتحان کن، یا آدرس کانترکت رو بفرست.`;
+}
+
+async function onUpdate(env, update) {
+  const m = update.message;
+  if (!m || !m.text) return;
+  let reply;
+  try {
+    reply = await answer(m.text);
+  } catch (e) {
+    console.error(e);
+    reply = "الان نتونستم قیمت رو بگیرم. چند لحظه بعد دوباره امتحان کن.";
+  }
+  await send(env, m.chat.id, reply);
+}
+
+async function postChannel(env) {
+  const text =
+    listMessage(await markets(CHANNEL_COINS), "📊 قیمت لحظه‌ای ارزهای دیجیتال") +
+    "\n\n🔎 قیمت هر ارز و توکن: @CryptoHunterAI_bot";
+  return send(env, env.CHANNEL, text);
+}
+
+// ---------- entry points ----------
+export default {
+  // automatic channel post (cron trigger)
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(postChannel(env).then(console.log).catch(console.error));
+  },
+
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const authed = env.TEST_KEY && url.searchParams.get("key") === env.TEST_KEY;
+
+    // messages from Telegram
+    if (request.method === "POST" && url.pathname === "/webhook") {
+      if (!env.TEST_KEY || request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.TEST_KEY) {
+        return new Response("forbidden", { status: 403 });
+      }
+      const update = await request.json();
+      ctx.waitUntil(onUpdate(env, update));
+      return new Response("ok");
+    }
+
+    // one-time setup: connect the bot to this Worker
+    if (authed && url.pathname === "/setup") {
+      const hook = await tg(env, "setWebhook", {
+        url: url.origin + "/webhook",
+        secret_token: env.TEST_KEY,
+        allowed_updates: ["message"],
+      });
+      const cmds = await tg(env, "setMyCommands", {
+        commands: [
+          { command: "start", description: "راهنما" },
+          { command: "top", description: "۱۰ ارز برتر" },
+          { command: "price", description: "قیمت یک ارز یا توکن" },
+        ],
+      });
+      return new Response("webhook: " + hook + "\ncommands: " + cmds);
+    }
+
+    // manual test of the channel post
+    if (authed && url.pathname === "/post") {
+      try {
+        return new Response(await postChannel(env));
+      } catch (e) {
+        return new Response("Error: " + e.message, { status: 500 });
+      }
+    }
+
+    return new Response("Crypto Hunter bot is running.");
+  },
+};
